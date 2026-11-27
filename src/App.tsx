@@ -7,6 +7,7 @@ import {
   GripVertical,
   Music2,
   Pause,
+  Pencil,
   Play,
   Plus,
   SkipBack,
@@ -194,6 +195,203 @@ interface YouTubeMetadata {
   thumbnail_url?: string
 }
 
+interface YouTubeApiError {
+  message?: string
+  errors?: Array<{ reason?: string }>
+}
+
+interface YouTubeApiResponse<T> {
+  items?: T[]
+  nextPageToken?: string
+  error?: YouTubeApiError
+}
+
+interface YouTubePlaylistResource {
+  snippet?: { title?: string }
+}
+
+interface YouTubePlaylistItemResource {
+  snippet?: {
+    title?: string
+    channelTitle?: string
+    resourceId?: { videoId?: string }
+    thumbnails?: Record<string, { url?: string }>
+  }
+}
+
+interface YouTubeVideoResource {
+  id?: string
+  contentDetails?: { duration?: string }
+}
+
+interface ImportedYouTubePlaylist {
+  name: string
+  tracks: Track[]
+  skippedCount: number
+}
+
+function parseYouTubePlaylistId(value: string) {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    return null
+  }
+
+  const hostname = url.hostname.toLowerCase()
+  if (
+    hostname !== 'youtu.be'
+    && hostname !== 'youtube.com'
+    && !hostname.endsWith('.youtube.com')
+  ) return null
+  if (!url.searchParams.has('list')) return null
+
+  const playlistId = url.searchParams.get('list') ?? ''
+  if (!/^[\w-]{2,}$/.test(playlistId)) {
+    throw new Error('YouTube 플레이리스트 링크에서 유효한 목록 ID를 찾지 못했습니다.')
+  }
+  return playlistId
+}
+
+async function fetchYouTubeApi<T>(
+  resource: string,
+  params: Record<string, string>,
+  apiKey: string,
+): Promise<YouTubeApiResponse<T>> {
+  const url = new URL(`https://www.googleapis.com/youtube/v3/${resource}`)
+  Object.entries({ ...params, key: apiKey }).forEach(([name, value]) => {
+    url.searchParams.set(name, value)
+  })
+
+  const response = await fetch(url)
+  const result = await response.json() as YouTubeApiResponse<T>
+  if (!response.ok) {
+    const reason = result.error?.errors?.[0]?.reason
+    if (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded') {
+      throw new Error('YouTube API 일일 사용 한도를 초과했습니다. 잠시 후 다시 시도해 주세요.')
+    }
+    if (reason === 'keyInvalid') {
+      throw new Error('YouTube API 키가 올바르지 않습니다. 설정을 확인해 주세요.')
+    }
+    if (reason === 'playlistNotFound') {
+      throw new Error('플레이리스트를 찾지 못했습니다. 공개 또는 일부 공개 목록인지 확인해 주세요.')
+    }
+    throw new Error(result.error?.message
+      ? `YouTube API 오류: ${result.error.message}`
+      : `YouTube API 요청에 실패했습니다. (${response.status})`)
+  }
+  return result
+}
+
+function parseYouTubeDuration(value: string | undefined) {
+  const match = value?.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/)
+  if (!match) return 0
+  return Number(match[1] ?? 0) * 3600
+    + Number(match[2] ?? 0) * 60
+    + Number(match[3] ?? 0)
+}
+
+async function fetchYouTubePlaylist(
+  playlistId: string,
+  apiKey: string,
+): Promise<ImportedYouTubePlaylist> {
+  const playlistResponse = await fetchYouTubeApi<YouTubePlaylistResource>(
+    'playlists',
+    { part: 'snippet', id: playlistId },
+    apiKey,
+  )
+  const name = playlistResponse.items?.[0]?.snippet?.title?.trim()
+  if (!name) {
+    throw new Error('플레이리스트 정보를 읽지 못했습니다. 공개 또는 일부 공개 목록인지 확인해 주세요.')
+  }
+
+  const items: YouTubePlaylistItemResource[] = []
+  let pageToken = ''
+  do {
+    const page = await fetchYouTubeApi<YouTubePlaylistItemResource>(
+      'playlistItems',
+      {
+        part: 'snippet',
+        playlistId,
+        maxResults: '50',
+        ...(pageToken ? { pageToken } : {}),
+      },
+      apiKey,
+    )
+    items.push(...(page.items ?? []))
+    pageToken = page.nextPageToken ?? ''
+  } while (pageToken)
+
+  let skippedCount = 0
+  const candidates = items.flatMap((item) => {
+    const snippet = item.snippet
+    const videoId = snippet?.resourceId?.videoId
+    const title = snippet?.title?.trim()
+    if (
+      !videoId
+      || !/^[\w-]{11}$/.test(videoId)
+      || !title
+      || /^(private|deleted) video$/i.test(title)
+    ) {
+      skippedCount += 1
+      return []
+    }
+
+    return [{
+      videoId,
+      title,
+      artist: snippet.channelTitle?.trim() || 'YouTube',
+      thumbnailUrl: snippet.thumbnails?.maxres?.url
+        ?? snippet.thumbnails?.standard?.url
+        ?? snippet.thumbnails?.high?.url
+        ?? snippet.thumbnails?.medium?.url
+        ?? snippet.thumbnails?.default?.url
+        ?? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    }]
+  })
+  if (!candidates.length) {
+    throw new Error('가져올 수 있는 공개 영상이 플레이리스트에 없습니다.')
+  }
+
+  const durations = new Map<string, number>()
+  const videoIds = [...new Set(candidates.map((candidate) => candidate.videoId))]
+  for (let index = 0; index < videoIds.length; index += 50) {
+    const batch = videoIds.slice(index, index + 50)
+    const videos = await fetchYouTubeApi<YouTubeVideoResource>(
+      'videos',
+      { part: 'contentDetails', id: batch.join(',') },
+      apiKey,
+    )
+    for (const video of videos.items ?? []) {
+      if (video.id) durations.set(video.id, parseYouTubeDuration(video.contentDetails?.duration))
+    }
+  }
+
+  return {
+    name,
+    skippedCount,
+    tracks: candidates.map((candidate) => ({
+      id: `track-${crypto.randomUUID()}`,
+      platform: 'youtube',
+      platformTrackId: candidate.videoId,
+      title: candidate.title,
+      artist: candidate.artist,
+      thumbnailUrl: candidate.thumbnailUrl,
+      duration: durations.get(candidate.videoId) ?? 0,
+    })),
+  }
+}
+
+function uniquePlaylistName(baseName: string, playlists: Playlist[]) {
+  let name = baseName
+  let suffix = 2
+  while (playlists.some((playlist) => playlist.name === name)) {
+    name = `${baseName} ${suffix}`
+    suffix += 1
+  }
+  return name
+}
+
 function parseTrackSource(value: string): TrackSource {
   let url: URL
   try {
@@ -241,6 +439,8 @@ export default function App() {
   const [initialState] = useState(readStoredAppState)
   const [playlists, setPlaylists] = useState(initialState.playlists)
   const [selectedId, setSelectedId] = useState(initialState.selectedId)
+  const [editingPlaylistId, setEditingPlaylistId] = useState('')
+  const [playlistNameDraft, setPlaylistNameDraft] = useState('')
   const [playbackPlaylistId, setPlaybackPlaylistId] = useState(initialState.playbackPlaylistId)
   const [currentTrackId, setCurrentTrackId] = useState(initialState.currentTrackId)
   const [isPlaying, setIsPlaying] = useState(false)
@@ -343,6 +543,28 @@ export default function App() {
     setSelectedId(id)
   }
 
+  function startRenamePlaylist(playlist: Playlist) {
+    setEditingPlaylistId(playlist.id)
+    setPlaylistNameDraft(playlist.name)
+  }
+
+  function savePlaylistName(playlistId: string) {
+    const name = playlistNameDraft.trim()
+    if (!name) {
+      showNotice('플레이리스트 이름을 입력해 주세요.', true)
+      return
+    }
+    setPlaylists((current) => current.map((playlist) => (
+      playlist.id === playlistId ? { ...playlist, name } : playlist
+    )))
+    setEditingPlaylistId('')
+  }
+
+  function cancelPlaylistRename() {
+    setEditingPlaylistId('')
+    setPlaylistNameDraft('')
+  }
+
   function selectTrack(track: Track, play = true, playlistId = selectedId) {
     setPlaybackPlaylistId(playlistId)
     setCurrentTrackId(track.id)
@@ -365,13 +587,40 @@ export default function App() {
 
   async function addTrack(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!selectedPlaylist) return
     const value = query.trim()
     if (!value) return
 
     setIsAdding(true)
     setAddError('')
     try {
+      const youtubePlaylistId = parseYouTubePlaylistId(value)
+      if (youtubePlaylistId) {
+        const apiKey = import.meta.env.VITE_YOUTUBE_API_KEY?.trim()
+        if (!apiKey) {
+          throw new Error('YouTube 플레이리스트 가져오기를 사용하려면 VITE_YOUTUBE_API_KEY 설정이 필요합니다.')
+        }
+
+        const imported = await fetchYouTubePlaylist(youtubePlaylistId, apiKey)
+        const playlistId = `playlist-${crypto.randomUUID()}`
+        setPlaylists((current) => [...current, {
+          id: playlistId,
+          name: uniquePlaylistName(imported.name, current),
+          tracks: imported.tracks,
+        }])
+        setSelectedId(playlistId)
+        setPlaybackPlaylistId(playlistId)
+        setCurrentTrackId('')
+        setProgress(0)
+        setIsPlaying(false)
+        setViewerOpen(false)
+        setQuery('')
+        showNotice(`${imported.tracks.length}곡을 가져왔어요${imported.skippedCount ? ` · ${imported.skippedCount}개 제외` : ''}`)
+        return
+      }
+
+      if (!selectedPlaylist) {
+        throw new Error('영상 하나를 추가하려면 먼저 플레이리스트를 만들어 주세요.')
+      }
       const source = parseTrackSource(value)
       const metadata = await fetchTrackMetadata(source)
       const track: Track = {
@@ -399,14 +648,31 @@ export default function App() {
     }
   }
 
+  function renderYouTubeInput() {
+    return (
+      <>
+        <form className="add-track-form" onSubmit={addTrack}>
+          <Youtube size={17} aria-hidden="true" />
+          <input
+            aria-label="YouTube 영상 또는 플레이리스트 링크"
+            placeholder="YouTube 영상 또는 플레이리스트 링크"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value)
+              setAddError('')
+            }}
+          />
+          <button className={`add-button ${isAdding ? 'is-loading' : ''}`} type="submit" disabled={isAdding || !query.trim()} aria-label="추가">
+            {isAdding ? '불러오는 중' : <Plus size={18} />}
+          </button>
+        </form>
+        {addError && <p className="add-error" role="alert">{addError}</p>}
+      </>
+    )
+  }
+
   function createPlaylist() {
-    const baseName = '새 플레이리스트'
-    let name = baseName
-    let suffix = 2
-    while (playlists.some((playlist) => playlist.name === name)) {
-      name = `${baseName} ${suffix}`
-      suffix += 1
-    }
+    const name = uniquePlaylistName('새 플레이리스트', playlists)
     const playlist = { id: `playlist-${crypto.randomUUID()}`, name, tracks: [] }
     setPlaylists((current) => [...current, playlist])
     choosePlaylist(playlist.id)
@@ -414,6 +680,29 @@ export default function App() {
     setCurrentTrackId('')
     setIsPlaying(false)
     setProgress(0)
+  }
+
+  function removePlaylist(playlistId: string) {
+    const deletedPlaylist = playlists.find((playlist) => playlist.id === playlistId)
+    if (!deletedPlaylist) return
+
+    const remaining = playlists.filter((playlist) => playlist.id !== playlistId)
+    const nextSelectedPlaylist = selectedId === playlistId
+      ? remaining[0]
+      : selectedPlaylist
+    setPlaylists(remaining)
+
+    if (selectedId === playlistId) setSelectedId(nextSelectedPlaylist?.id ?? '')
+    if (playbackPlaylistId === playlistId || remaining.length === 0) {
+      const nextPlaybackPlaylist = nextSelectedPlaylist ?? remaining[0]
+      setPlaybackPlaylistId(nextPlaybackPlaylist?.id ?? '')
+      setCurrentTrackId(nextPlaybackPlaylist?.tracks[0]?.id ?? '')
+      setIsPlaying(false)
+      setProgress(0)
+      setViewerOpen(false)
+    }
+
+    showNotice(`"${deletedPlaylist.name}" 플레이리스트를 삭제했어요.`)
   }
 
   function removeTrack(trackId: string) {
@@ -474,16 +763,29 @@ export default function App() {
           </a>
           {playlists.length > 0 && (
             <div className="sidebar-section">
+              <p className="sidebar-label">플레이리스트</p>
               <nav className="playlist-nav" aria-label="내 플레이리스트">
                 {playlists.map((playlist) => (
-                  <button
-                    className={`playlist-link ${playlist.id === selectedId ? 'active' : ''}`}
+                  <div
+                    className={`playlist-item ${playlist.id === selectedId ? 'active' : ''}`}
                     key={playlist.id}
-                    onClick={() => choosePlaylist(playlist.id)}
                   >
-                    <span className="playlist-link-copy">{playlist.name}</span>
-                    <span className="playlist-count">{playlist.tracks.length}</span>
-                  </button>
+                    <button
+                      className="playlist-link"
+                      onClick={() => choosePlaylist(playlist.id)}
+                    >
+                      <span className="playlist-link-copy">{playlist.name}</span>
+                      <span className="playlist-count">{playlist.tracks.length}</span>
+                    </button>
+                    <button
+                      className="playlist-delete"
+                      aria-label={`${playlist.name} 플레이리스트 삭제`}
+                      title="플레이리스트 삭제"
+                      onClick={() => removePlaylist(playlist.id)}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
                 ))}
               </nav>
               <button className="new-playlist" onClick={createPlaylist} aria-label="새 플레이리스트">
@@ -495,41 +797,72 @@ export default function App() {
         </aside>
 
         <main className={`main-content ${playlists.length === 0 ? 'no-playlists' : ''}`}>
-          <header className="topbar">
-            <span>{selectedPlaylist?.name ?? 'Mixroom'}</span>
-            {playbackPlaylistId !== selectedId && playbackPlaylist && <small>재생 중: {playbackPlaylist.name}</small>}
-          </header>
-
           <div className="content-scroll">
             {selectedPlaylist ? (
               <>
                 <section className="playlist-heading">
                   <div>
-                    <h1>{selectedPlaylist.name}</h1>
+                    <div className="playlist-title-row">
+                      {editingPlaylistId === selectedPlaylist.id ? (
+                        <>
+                          <input
+                            autoFocus
+                            className="playlist-name-input"
+                            aria-label="플레이리스트 이름"
+                            value={playlistNameDraft}
+                            onChange={(event) => setPlaylistNameDraft(event.target.value)}
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter') {
+                                event.preventDefault()
+                                savePlaylistName(selectedPlaylist.id)
+                              }
+                              if (event.key === 'Escape') cancelPlaylistRename()
+                            }}
+                          />
+                          <button
+                            className="rename-action"
+                            aria-label="이름 저장"
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={() => savePlaylistName(selectedPlaylist.id)}
+                          >
+                            <Check size={15} />
+                          </button>
+                          <button
+                            className="rename-action"
+                            aria-label="이름 변경 취소"
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={cancelPlaylistRename}
+                          >
+                            <X size={15} />
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <h1>{selectedPlaylist.name}</h1>
+                          <button
+                            className="rename-action"
+                            aria-label={`${selectedPlaylist.name} 이름 바꾸기`}
+                            title="플레이리스트 이름 바꾸기"
+                            onClick={() => startRenamePlaylist(selectedPlaylist)}
+                          >
+                            <Pencil size={14} />
+                          </button>
+                        </>
+                      )}
+                    </div>
                     <p>{selectedPlaylist.tracks.length}곡</p>
                   </div>
                 </section>
 
                 <section className="add-section" aria-label="YouTube 영상 추가">
-                  <form className="add-track-form" onSubmit={addTrack}>
-                    <Youtube size={17} aria-hidden="true" />
-                    <input
-                      aria-label="YouTube 영상 링크"
-                      placeholder="YouTube 영상 링크 붙여넣기"
-                      value={query}
-                      onChange={(event) => {
-                        setQuery(event.target.value)
-                        setAddError('')
-                      }}
-                    />
-                    <button className="add-button" type="submit" disabled={isAdding || !query.trim()} aria-label="곡 추가">
-                      {isAdding ? '확인 중' : <Plus size={18} />}
-                    </button>
-                  </form>
-                  {addError && <p className="add-error" role="alert">{addError}</p>}
+                  {renderYouTubeInput()}
                 </section>
 
                 <section className="tracks-section" aria-label="플레이리스트 곡">
+                  <div className="tracks-heading">
+                    <h2>곡 목록</h2>
+                    <span>{selectedPlaylist.tracks.length}</span>
+                  </div>
                   {selectedPlaylist.tracks.length ? (
                     <div className="track-list">
                       {selectedPlaylist.tracks.map((track, index) => {
@@ -567,8 +900,11 @@ export default function App() {
                     </div>
                   ) : (
                     <div className="empty-state">
-                      <Music2 size={20} aria-hidden="true" />
-                      <p>아직 곡이 없어요</p>
+                      <div className="empty-state-icon"><Music2 size={20} aria-hidden="true" /></div>
+                      <div>
+                        <strong>아직 곡이 없어요</strong>
+                        <p>위에 YouTube 링크를 붙여 첫 곡을 추가해보세요.</p>
+                      </div>
                     </div>
                   )}
                 </section>
@@ -577,7 +913,10 @@ export default function App() {
               <section className="empty-library">
                 <Music2 size={24} aria-hidden="true" />
                 <h1>플레이리스트가 없어요</h1>
-                <p>새 플레이리스트를 만들어 시작해 보세요.</p>
+                <p>YouTube 플레이리스트를 가져오거나 새 목록을 만들어 보세요.</p>
+                <div className="empty-library-import">
+                  {renderYouTubeInput()}
+                </div>
                 <button className="create-playlist-primary" onClick={createPlaylist}>
                   <Plus size={17} />
                   플레이리스트 만들기
