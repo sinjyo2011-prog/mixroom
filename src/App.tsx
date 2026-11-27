@@ -760,6 +760,7 @@ export default function App() {
           <a className="brand" href="#" aria-label="Mixroom 홈">
             <span className="brand-icon"><Music2 size={18} /></span>
             <span>mixroom</span>
+            <small className="brand-version">v1.2</small>
           </a>
           {playlists.length > 0 && (
             <div className="sidebar-section">

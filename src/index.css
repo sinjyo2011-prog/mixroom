@@ -20,6 +20,7 @@ button:disabled { opacity: .38; cursor: default !important; }
 .sidebar { display: flex; height: calc(100vh - 78px); min-height: 420px; flex-direction: column; padding: 25px 15px; border-right: 1px solid #202123; background: #101113; }
 .brand { display: flex; align-items: center; gap: 9px; padding: 0 6px; color: #f0f0ef; font-size: 15px; font-weight: 650; letter-spacing: -.4px; text-decoration: none; }
 .brand-icon { display: grid; width: 27px; height: 27px; place-items: center; border-radius: 8px; color: #151712; background: #d3eaa7; }
+.brand-version { color: #777980; font-size: 9px; font-weight: 400; letter-spacing: 0; }
 .sidebar-section { margin-top: 37px; }
 .sidebar-label { margin: 0 10px 10px; color: #74767a; font-size: 10px; font-weight: 550; }
 .playlist-nav { display: grid; gap: 3px; }
@@ -160,7 +161,7 @@ button:disabled { opacity: .38; cursor: default !important; }
 }
 
 @media (max-width: 480px) {
-  .brand > span:last-child { display: none; }
+  .brand > span:nth-child(2) { display: none; }
   .sidebar { gap: 9px; }
   .playlist-link { min-width: 52px; max-width: 120px; }
   .playlist-link-copy { font-size: 9px; }
